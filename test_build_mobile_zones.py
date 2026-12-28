@@ -4,6 +4,8 @@ import json
 import sys
 import tempfile
 import unittest
+import urllib.error
+from datetime import date, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -96,6 +98,7 @@ class AutomationTest(unittest.TestCase):
             mock.patch.object(b, "SOURCE", self.dir / "fuente.json"),
             mock.patch.object(b, "OUTPUT", self.dir / "mobile_zones.json"),
             mock.patch.object(b, "REPORT", self.dir / "report.json"),
+            mock.patch.object(b, "DGT_DOWN_MARK", self.dir / "dgt_caida_desde.txt"),
             mock.patch.object(b, "download_pdf", return_value=("https://dgt/x.pdf", b"PDF-1")),
             mock.patch.object(b, "github_output"),
         ]
@@ -140,6 +143,83 @@ class AutomationTest(unittest.TestCase):
         self.assertIn("Overpass", str(e.exception.code))
         self.assertFalse(b.OUTPUT.exists())
         self.assertFalse(b.SOURCE.exists())
+
+    def test_caida_pasajera_de_la_dgt_no_es_un_fallo(self):
+        b.download_pdf.side_effect = b.DgtUnavailable("fuera de servicio")
+        self.run_main("--if-changed")
+        b.github_output.assert_called_once_with(changed="false")
+        self.assertEqual(b.DGT_DOWN_MARK.read_text(), date.today().isoformat())
+        self.assertFalse(b.OUTPUT.exists())
+
+    def test_caida_larga_de_la_dgt_si_es_un_fallo(self):
+        b.download_pdf.side_effect = b.DgtUnavailable("fuera de servicio")
+        since = date.today() - timedelta(days=b.DGT_DOWN_MAX_DAYS)
+        b.DGT_DOWN_MARK.write_text(since.isoformat())
+        with self.assertRaises(SystemExit):
+            self.run_main("--if-changed")
+
+    def test_caida_de_la_dgt_al_regenerar_todo_es_un_fallo(self):
+        b.download_pdf.side_effect = b.DgtUnavailable("fuera de servicio")
+        with self.assertRaises(SystemExit):
+            self.run_main()
+
+    def test_la_caida_se_olvida_cuando_la_dgt_vuelve(self):
+        b.DGT_DOWN_MARK.write_text("2026-12-20")
+        b.SOURCE.write_text(json.dumps({"pdfSha256": hashlib.sha256(b"PDF-1").hexdigest()}))
+        self.run_main("--if-changed")
+        self.assertFalse(b.DGT_DOWN_MARK.exists())
+
+
+class DownloadTest(unittest.TestCase):
+    """Descarga del PDF y consultas a Overpass (sin red: se sustituye http_get)."""
+
+    def setUp(self):
+        for p in (mock.patch.object(b.time, "sleep"), mock.patch.object(b, "log"),
+                  mock.patch.object(b, "_overpass_streak", 0), mock.patch.object(b, "OVERPASS_FAILURES", [])):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_pagina_de_mantenimiento_de_la_dgt(self):
+        html = "<html><title>Página sin servicio</title></html>".encode()
+        with mock.patch.object(b, "http_get", return_value=html):
+            with self.assertRaises(b.DgtUnavailable):
+                b.download_pdf()
+
+    def test_la_dgt_no_responde(self):
+        with mock.patch.object(b, "http_get", side_effect=TimeoutError("timed out")):
+            with self.assertRaises(b.DgtUnavailable):
+                b.download_pdf()
+
+    def test_pagina_sin_el_pdf_es_un_cambio_de_formato(self):
+        with mock.patch.object(b, "http_get", return_value=b"<html><a href='otro.pdf'>x</a></html>"):
+            with self.assertRaises(SystemExit):
+                b.download_pdf()
+
+    def test_pagina_que_ya_no_existe_no_es_una_caida(self):
+        gone = urllib.error.HTTPError(b.DGT_PAGE, 404, "Not Found", None, None)
+        with mock.patch.object(b, "http_get", side_effect=gone):
+            with self.assertRaises(urllib.error.HTTPError):
+                b.download_pdf()
+
+    def test_overpass_caido_deja_de_reintentarse(self):
+        with mock.patch.object(b, "http_get", side_effect=TimeoutError("timed out")) as get:
+            for what in ("Albacete", "Alicante", "Almería", "Asturias"):
+                with self.assertRaises(RuntimeError):
+                    b.overpass_query("q", what, timeout=1)
+        # Dos descargas completas (3 intentos × 2 servidores cada una) y ni una petición más.
+        self.assertEqual(get.call_count, 2 * 3 * len(b.OVERPASS))
+        self.assertEqual(len(b.OVERPASS_FAILURES), 2)
+
+    def test_un_fallo_suelto_de_overpass_no_lo_da_por_caido(self):
+        answers = [TimeoutError("timed out")] * (3 * len(b.OVERPASS)) + [b"{}"] + \
+                  [TimeoutError("timed out")] * (3 * len(b.OVERPASS)) + [b"{}"]
+        with mock.patch.object(b, "http_get", side_effect=answers):
+            with self.assertRaises(RuntimeError):
+                b.overpass_query("q", "Albacete", timeout=1)
+            self.assertEqual(b.overpass_query("q", "Alicante", timeout=1), b"{}")
+            with self.assertRaises(RuntimeError):
+                b.overpass_query("q", "Almería", timeout=1)
+            self.assertEqual(b.overpass_query("q", "Asturias", timeout=1), b"{}")
 
 
 if __name__ == "__main__":

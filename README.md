@@ -25,6 +25,17 @@ a la publicación anterior, o si el PDF trae menos de 300 tramos (p. ej. porque 
 formato), no se publica nada y se abre una *issue*. La app sigue usando los últimos datos buenos.
 Lo descargado se guarda en caché igualmente, así que el siguiente intento es más rápido.
 
+Las caídas de servicios ajenos se tratan así:
+
+- si **la web de la DGT** no responde o muestra su página de «sin servicio», la comprobación
+  diaria termina bien con un aviso y lo vuelve a intentar al día siguiente; sólo falla (y abre la
+  *issue*) si la caída dura 7 días seguidos o si tocaba regenerar todo;
+- si **Overpass** no responde en dos descargas seguidas se da por caído y no se reintenta más en
+  esa ejecución, para no gastar horas en algo que ya no se va a publicar.
+
+El último paso vuelve a habilitar el propio workflow: GitHub desactiva los programados tras 60
+días sin actividad en el repositorio, y aquí sólo hay commits cuando la DGT cambia sus datos.
+
 [`fuente.json`](fuente.json) indica qué PDF se usó y la cobertura obtenida;
 [`report.json`](report.json) lista lo que no se pudo situar.
 

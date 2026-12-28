@@ -42,6 +42,7 @@ import re
 import sys
 import time
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -55,9 +56,11 @@ CACHE = HERE / ".cache"
 OUTPUT = HERE / "mobile_zones.json"
 REPORT = HERE / "report.json"
 SOURCE = HERE / "fuente.json"
+DGT_DOWN_MARK = CACHE / "dgt_caida_desde.txt"   # día en que la web de la DGT empezó a fallar
 
 OSM_CACHE_DAYS = 30            # los datos de OpenStreetMap se vuelven a descargar al mes
 MIN_KM_RATIO = 0.9             # salvaguarda: no publicar si se sitúan menos km que el 90 % de antes
+DGT_DOWN_MAX_DAYS = 7          # días seguidos de caída de la web de la DGT que se toleran sin error
 MIN_ZONES = 300                # salvaguarda: el PDF debe traer al menos estos tramos
 
 DGT_PAGE = "https://www.dgt.es/conoce-el-estado-del-trafico/vigilancia-y-control/equipos-y-tramos-de-vigilancia/"
@@ -74,9 +77,42 @@ USER_AGENT = "AvisadorRadares-tools/0.1 (generador de tramos de radar movil)"
 OVERPASS_FAILURES: list[str] = []
 
 
+# Descargas seguidas en las que no ha respondido ningún servidor. A la segunda se da Overpass por
+# caído y no se vuelve a intentar en esta ejecución: como ya no se va a publicar nada, seguir
+# reintentando tramo a tramo sólo consume horas (el 01/12/2026 agotó así el tiempo del trabajo).
+OVERPASS_DOWN_AFTER = 2
+_overpass_streak = 0
+
+
 def overpass_unavailable(what: str, last: Exception) -> RuntimeError:
     OVERPASS_FAILURES.append(f"{what}: {last}")
     return RuntimeError(f"Overpass no responde: {last}")
+
+
+def overpass_query(query: str, what: str, *, timeout: int, pause: int = 20) -> bytes:
+    """Lanza la consulta en cada servidor de Overpass (tres intentos por servidor)."""
+    global _overpass_streak
+    if _overpass_streak >= OVERPASS_DOWN_AFTER:
+        raise RuntimeError("Overpass no responde (dado por caído en esta ejecución; no se reintenta)")
+    last = None
+    for endpoint in OVERPASS:
+        for attempt in range(3):
+            try:
+                body = http_get(endpoint, data=urllib.parse.urlencode({"data": query}).encode(), timeout=timeout)
+                _overpass_streak = 0
+                return body
+            except Exception as e:  # noqa: BLE001 - se reintenta con otro servidor
+                last = e
+                log(f"  Overpass {endpoint} falló ({e}); reintento")
+                time.sleep(pause * (attempt + 1))
+    _overpass_streak += 1
+    if _overpass_streak >= OVERPASS_DOWN_AFTER:
+        log("  Overpass se da por caído: no se reintenta más en esta ejecución")
+    raise overpass_unavailable(what, last)
+
+
+class DgtUnavailable(Exception):
+    """La web de la DGT no responde o está en mantenimiento (no es un cambio de formato)."""
 
 # Nombre de provincia tal y como lo escribe la DGT → códigos ISO 3166-2 que puede tener en OSM
 # (las comunidades uniprovinciales pueden estar etiquetadas con el código de la comunidad).
@@ -213,13 +249,41 @@ class Piece:
 
 def download_pdf() -> tuple[str, bytes]:
     """URL y contenido del PDF de radares vigente en la web de la DGT."""
-    page = retry(DGT_PAGE).decode("utf-8", "replace")
+    page = dgt_get(DGT_PAGE).decode("utf-8", "replace")
     links = re.findall(r'href="([^"]*INFORME_CINEMOMETROS[^"]*\.pdf)"', page, re.I)
     if not links:
+        # Cuando la web está en mantenimiento responde 200 con una página de «sin servicio».
+        if re.search(r"sin servicio|no est[aá] disponible", page, re.I):
+            raise DgtUnavailable("la web de la DGT está fuera de servicio (página de mantenimiento)")
         sys.exit("No se encuentra el PDF INFORME_CINEMOMETROS en la página de la DGT")
     url = urllib.parse.urljoin(DGT_PAGE, links[0])
     log("PDF de la DGT:", url)
-    return url, retry(url)
+    return url, dgt_get(url)
+
+
+def dgt_get(url: str) -> bytes:
+    """Descarga de la web de la DGT; si no responde (o da un error 5xx) lanza DgtUnavailable."""
+    try:
+        return retry(url)
+    except urllib.error.HTTPError as e:
+        if e.code < 500:  # 404, 403...: la página ha cambiado de sitio, no es una caída
+            raise
+        raise DgtUnavailable(f"la web de la DGT responde con error {e.code}") from e
+    except Exception as e:  # noqa: BLE001 - sin conexión, tiempo agotado...
+        raise DgtUnavailable(f"la web de la DGT no responde ({e})") from e
+
+
+def dgt_down_days() -> int:
+    """Días que lleva caída la web de la DGT (el primero se apunta en la caché, que se conserva
+    entre ejecuciones)."""
+    today = date.today()
+    try:
+        since = date.fromisoformat(DGT_DOWN_MARK.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        since = today
+        DGT_DOWN_MARK.parent.mkdir(parents=True, exist_ok=True)
+        DGT_DOWN_MARK.write_text(today.isoformat(), encoding="utf-8")
+    return (today - since).days
 
 
 def parse_pdf(pdf_bytes: bytes) -> tuple[list[Zone], str | None]:
@@ -287,16 +351,7 @@ out geom;"""
     key = hashlib.sha1(query.encode()).hexdigest()[:12]
 
     def fetch():
-        last = None
-        for endpoint in OVERPASS:
-            for attempt in range(3):
-                try:
-                    return http_get(endpoint, data=urllib.parse.urlencode({"data": query}).encode(), timeout=700)
-                except Exception as e:  # noqa: BLE001 - se reintenta con otro servidor
-                    last = e
-                    log(f"  Overpass {endpoint} falló ({e}); reintento")
-                    time.sleep(20 * (attempt + 1))
-        raise overpass_unavailable(province, last)
+        return overpass_query(query, province, timeout=700)
 
     return json.loads(cached(f"osm_{PROVINCES[province][0]}_{key}.json", fetch, OSM_CACHE_DAYS))
 
@@ -310,15 +365,7 @@ way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified)(_link)?
 out geom;"""
 
     def fetch():
-        last = None
-        for endpoint in OVERPASS:
-            for attempt in range(3):
-                try:
-                    return http_get(endpoint, data=urllib.parse.urlencode({"data": query}).encode(), timeout=400)
-                except Exception as e:  # noqa: BLE001
-                    last = e
-                    time.sleep(15 * (attempt + 1))
-        raise overpass_unavailable(f"red viaria {bbox}", last)
+        return overpass_query(query, f"red viaria {bbox}", timeout=400, pause=15)
 
     return json.loads(cached(f"net_{bbox.replace(',', '_')}.json", fetch, OSM_CACHE_DAYS))
 
@@ -861,7 +908,19 @@ def main():
     if args.pdf:
         pdf_url, pdf = Path(args.pdf).resolve().as_uri(), Path(args.pdf).read_bytes()
     else:
-        pdf_url, pdf = download_pdf()
+        try:
+            pdf_url, pdf = download_pdf()
+        except DgtUnavailable as e:
+            # Una caída pasajera no es un fallo de la comprobación diaria: se reintenta mañana.
+            # Sólo es un error si dura muchos días o si había que regenerar sí o sí.
+            days = dgt_down_days()
+            if args.if_changed and days < DGT_DOWN_MAX_DAYS:
+                log(f"::warning title=Web de la DGT no disponible::No se ha podido comprobar si hay PDF "
+                    f"nuevo: {e}. Se reintentará en la próxima ejecución (lleva {days} día(s) así).")
+                github_output(changed="false")
+                return
+            sys.exit(f"No se puede descargar el PDF de la DGT: {e} (lleva {days} día(s) así).")
+        DGT_DOWN_MARK.unlink(missing_ok=True)
     pdf_sha = hashlib.sha256(pdf).hexdigest()
     previous = json.loads(SOURCE.read_text(encoding="utf-8")) if SOURCE.exists() else {}
     if args.if_changed and previous.get("pdfSha256") == pdf_sha:

@@ -18,6 +18,7 @@ on:
 permissions:
   contents: write
   issues: write
+  actions: write   # para mantener activo el workflow programado (último paso)
 
 concurrency:
   group: regenerar
@@ -103,3 +104,12 @@ jobs:
               --title "Falló la regeneración de tramos de radar móvil o del sentido de los radares" \
               --body "La ejecución ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }} ha fallado. No se ha publicado nada: la app sigue usando los últimos tramos buenos. Revisa el registro (puede que la DGT haya cambiado el formato del PDF o que un servicio no respondiera)."
           fi
+
+      # GitHub desactiva los workflows programados tras 60 días sin actividad en el repositorio, y
+      # aquí sólo hay commits cuando la DGT cambia sus datos. Volver a habilitarlo reinicia la cuenta.
+      - name: Mantener activo el workflow programado
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/regenerar.yml/enable"

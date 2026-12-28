@@ -215,16 +215,7 @@ def fetch_ways(points: list[Point]) -> list[Way]:
     key = hashlib.sha1(query.encode()).hexdigest()[:12]
 
     def fetch():
-        last = None
-        for endpoint in OVERPASS:
-            for attempt in range(3):
-                try:
-                    return http_get(endpoint, data=urllib.parse.urlencode({"data": query}).encode(), timeout=1000)
-                except Exception as e:  # noqa: BLE001 - se reintenta con otro servidor
-                    last = e
-                    log(f"  Overpass {endpoint} falló ({e}); reintento")
-                    time.sleep(20 * (attempt + 1))
-        raise bmz.overpass_unavailable("vías junto a los radares", last)
+        return bmz.overpass_query(query, "vías junto a los radares", timeout=1000)
 
     data = json.loads(cached(f"osm_radar_ways_{key}.json", fetch, OSM_CACHE_DAYS))
     ways = []
