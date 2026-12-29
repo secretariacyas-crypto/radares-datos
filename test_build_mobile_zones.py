@@ -180,10 +180,15 @@ class DownloadTest(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def test_pagina_de_mantenimiento_de_la_dgt(self):
-        html = "<html><title>Página sin servicio</title></html>".encode()
-        with mock.patch.object(b, "http_get", return_value=html):
-            with self.assertRaises(b.DgtUnavailable):
-                b.download_pdf()
+        pages = [
+            "<html><title>Página sin servicio</title></html>",
+            "<html><title>Información y acceso al portal</title><img src='/_mant/cable.png'></html>",
+            "<html><p>Estamos realizando tareas de actualización y mejora técnica.</p></html>",
+        ]
+        for html in pages:
+            with mock.patch.object(b, "http_get", return_value=html.encode()):
+                with self.assertRaises(b.DgtUnavailable):
+                    b.download_pdf()
 
     def test_la_dgt_no_responde(self):
         with mock.patch.object(b, "http_get", side_effect=TimeoutError("timed out")):

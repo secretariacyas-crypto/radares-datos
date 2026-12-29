@@ -111,6 +111,10 @@ def overpass_query(query: str, what: str, *, timeout: int, pause: int = 20) -> b
     raise overpass_unavailable(what, last)
 
 
+DGT_MAINTENANCE = re.compile(
+    r"/_mant/|sin servicio|no est[aá] disponible|se restablecer[aá]|mantenimiento|tareas de actualizaci[oó]n", re.I)
+
+
 class DgtUnavailable(Exception):
     """La web de la DGT no responde o está en mantenimiento (no es un cambio de formato)."""
 
@@ -252,8 +256,10 @@ def download_pdf() -> tuple[str, bytes]:
     page = dgt_get(DGT_PAGE).decode("utf-8", "replace")
     links = re.findall(r'href="([^"]*INFORME_CINEMOMETROS[^"]*\.pdf)"', page, re.I)
     if not links:
-        # Cuando la web está en mantenimiento responde 200 con una página de «sin servicio».
-        if re.search(r"sin servicio|no est[aá] disponible", page, re.I):
+        # Cuando la web está en mantenimiento responde 200 con una página de aviso, cuyo texto va
+        # cambiando («Página sin servicio», «tareas de actualización»...) pero que siempre toma
+        # sus imágenes de /_mant/.
+        if DGT_MAINTENANCE.search(page):
             raise DgtUnavailable("la web de la DGT está fuera de servicio (página de mantenimiento)")
         sys.exit("No se encuentra el PDF INFORME_CINEMOMETROS en la página de la DGT")
     url = urllib.parse.urljoin(DGT_PAGE, links[0])
